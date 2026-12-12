@@ -488,9 +488,18 @@ class PedigreeChart(Report):
                 for next_handle in page_spec["page_links"].handlesByPage():
                     page_queue.append((next_handle, depth + 1))
 
-        # Pass 2: Render all pages now that every back-link is known
-        for page_spec in planned_pages:
-            self._render_page(page_spec)
+        # Pass 2: Render all pages with a single smooth 0% -> 100% progress bar
+        self._user.begin_progress(
+            _("Pedigree Chart"),
+            _("Generating %d pages...") % len(planned_pages),
+            len(planned_pages),
+        )
+        try:
+            for page_spec in planned_pages:
+                self._render_page(page_spec)
+                self._user.step_progress()
+        finally:
+            self._user.end_progress()
 
     def _plan_page(self, person_handle, depth=0):
         """Plan a single page's tree and outgoing links without drawing."""
