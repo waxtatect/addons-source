@@ -76,6 +76,7 @@ _ARROW = np.matrix([[-0.5 ,  0.55],
                     [ 0.0 , -0.05],
                     [-0.5 , -0.05],
                     [-0.5 ,  0.55]])
+_FLIPPED_ARROW = _ARROW * np.matrix([[-1, 0], [0, 1]])
 _SOURCE_ARROW_OFFSET = 2 # cm
 _LINE_X_OFFSET = 1 # cm
 _GUTTER_SIZE = 0.25 # cm
@@ -198,11 +199,17 @@ class PersonBox:
         self.person = None
 
         self.name = self.content = None
+        self.box_height = None
 
     def getPersonRecord(self):
-        """Return the person record if we have a valid handle"""
+        """Return the person record using report-level cache."""
         if self.person is None:
-            self.person = self.report.database.get_person_from_handle(self.person_handle)
+            cache = self.report._person_cache
+            if self.person_handle not in cache:
+                cache[self.person_handle] = self.report.database.get_person_from_handle(
+                    self.person_handle
+                )
+            self.person = cache[self.person_handle]
         return self.person
 
     def familyContinues(self, get_parents_handle):
@@ -220,9 +227,10 @@ class PersonBox:
 
         """
         name = name_displayer.display(self.person)
+        if len(name) * 0.25 < self.report.max_box_size:
+            return name
         width = cm2pt(self.report.max_box_size)
-        name = fontscale.string_trim(self.report.get_font(self.title_style), name, width)
-        return name
+        return fontscale.string_trim(self.report.get_font(self.title_style), name, width)
 
     def _getDateAndPlace(self, handle, event = None):
         date = place = None
@@ -244,9 +252,10 @@ class PersonBox:
         separator1 = ' ' if date is not None or place is not None else ''
         separator2 = ' ' if date is not None and place is not None else ''
         text = prefix + separator1 + (date or _PLACEHOLDER) + separator2 + (place or _PLACEHOLDER)
+        if len(text) * 0.25 < self.report.max_box_size:
+            return text
         width = cm2pt(self.report.max_box_size)
-        text = fontscale.string_trim(self.report.get_font(self.content_style), text, width)
-        return text
+        return fontscale.string_trim(self.report.get_font(self.content_style), text, width)
 
     def getInformation(self, refresh=False):
         """Return a tuple with the name and content for this person.
@@ -254,6 +263,11 @@ class PersonBox:
         refresh - don't reuse cached information, re-read from the database
         """
         if self.name is None or self.content is None or refresh:
+            cache_key = (self.person_handle, self.family_handle, self.isMother())
+            if not refresh and cache_key in self.report._info_cache:
+                self.name, self.content = self.report._info_cache[cache_key]
+                return self.name, self.content
+
             person = self.getPersonRecord()
             if person is None:
                 return "ERROR", ""
@@ -286,6 +300,8 @@ class PersonBox:
                     if e_type == 'Event':
                         date, place = self._getDateAndPlace(handle)
             self.content += "\n" + self._makeContent(self.death_symbol, date, place)
+
+            self.report._info_cache[cache_key] = (self.name, self.content)
 
         return self.name, self.content
 
@@ -378,6 +394,12 @@ class PedigreeChart(Report):
         # before the max requested, so I'm bumping this up by one to
         # compensate until I find where the calculation is wrong.
         self.max_generations = menu.get_option_by_name('maxgen').get_value() + 1
+
+        self._person_cache = {}
+        self._family_parents_cache = {}
+        self._info_cache = {}
+        self._font_cache = {}
+        self._font_height_cache = {}
 
         pid = menu.get_option_by_name('pid').get_value()
         self.center_person = database.get_person_from_gramps_id(pid)
@@ -474,32 +496,39 @@ class PedigreeChart(Report):
         self.page_number = PageCounter(1)
         self.page_link_counter = PageCounter(2)
 
-        center_handle = self.center_person.get_handle()
-        self.printed_pages[center_handle] = (1, self.max_generations)
-
-        # Pass 1: Discover all pages and populate self.source_pages completely
-        planned_pages = []
-        page_queue = deque([(center_handle, 0)])
-        while len(page_queue) > 0:
-            person_handle, depth = page_queue.popleft()
-            page_spec = self._plan_page(person_handle, depth)
-            if page_spec is not None:
-                planned_pages.append(page_spec)
-                for next_handle in page_spec["page_links"].handlesByPage():
-                    page_queue.append((next_handle, depth + 1))
-
-        # Pass 2: Render all pages with a single smooth 0% -> 100% progress bar
-        self._user.begin_progress(
-            _("Pedigree Chart"),
-            _("Generating %d pages...") % len(planned_pages),
-            len(planned_pages),
-        )
         try:
-            for page_spec in planned_pages:
-                self._render_page(page_spec)
-                self._user.step_progress()
+            center_handle = self.center_person.get_handle()
+            self.printed_pages[center_handle] = (1, self.max_generations)
+
+            # Pass 1: Discover all pages and populate self.source_pages completely
+            planned_pages = []
+            page_queue = deque([(center_handle, 0)])
+            while len(page_queue) > 0:
+                person_handle, depth = page_queue.popleft()
+                page_spec = self._plan_page(person_handle, depth)
+                if page_spec is not None:
+                    planned_pages.append(page_spec)
+                    for next_handle in page_spec["page_links"].handlesByPage():
+                        page_queue.append((next_handle, depth + 1))
+
+            # Pass 2: Render all pages with a single smooth 0% -> 100% progress bar
+            self._user.begin_progress(
+                _("Pedigree Chart"),
+                _("Generating %d pages...") % len(planned_pages),
+                len(planned_pages),
+            )
+            try:
+                for page_spec in planned_pages:
+                    self._render_page(page_spec)
+                    self._user.step_progress()
+            finally:
+                self._user.end_progress()
         finally:
-            self._user.end_progress()
+            self._person_cache.clear()
+            self._family_parents_cache.clear()
+            self._info_cache.clear()
+            self._font_cache.clear()
+            self._font_height_cache.clear()
 
     def _plan_page(self, person_handle, depth=0):
         """Plan a single page's tree and outgoing links without drawing."""
@@ -588,6 +617,8 @@ class PedigreeChart(Report):
 
                 self.doc.draw_box(content_style, text, x, y, w, h)
 
+            person_box.box_height = h
+
             link_text = page_links.getLink(person_box.person_handle)
             if link_text != "":
                 self._draw_link_arrow(link_text, y, h)
@@ -595,16 +626,17 @@ class PedigreeChart(Report):
             if x > self.columns[0]:
                 descendant = self.map[person_box.getDescendant()]
                 (dx, dy) = descendant.getPos()
-                dh = None
-                if is_format_valid:
+                dh = descendant.box_height
+                if dh is None:
                     descendant_name, descendant_content = descendant.getInformation()
-                    (dtw, dth) = descendant.getSize(descendant.title_style, descendant_name)
-                    (dw, dh) = descendant.getSize(descendant.content_style, descendant_content)
-                    dh = dth + dh
-                else:
-                    descendant_name, descendant_content = descendant.getInformation()
-                    text = descendant_name + "\n" + descendant_content
-                    (dw, dh) = descendant.getSize(descendant.content_style, text)
+                    if is_format_valid:
+                        (dtw, dth) = descendant.getSize(descendant.title_style, descendant_name)
+                        (dw, dh) = descendant.getSize(descendant.content_style, descendant_content)
+                        dh = dth + dh
+                    else:
+                        text = descendant_name + "\n" + descendant_content
+                        (dw, dh) = descendant.getSize(descendant.content_style, text)
+
                 x1 = x
                 y1 = y + h / 2
                 x2 = dx + _LINE_X_OFFSET
@@ -634,9 +666,14 @@ class PedigreeChart(Report):
         self.doc.end_page()
 
     def get_parents_handle(self, family_handle):
-        """Return father handle and mother handle"""
-        family = self.database.get_family_from_handle(family_handle)
-        return family.get_father_handle(), family.get_mother_handle()
+        """Return (father_handle, mother_handle) with in-memory caching."""
+        if family_handle not in self._family_parents_cache:
+            family = self.database.get_family_from_handle(family_handle)
+            self._family_parents_cache[family_handle] = (
+                family.get_father_handle(),
+                family.get_mother_handle(),
+            )
+        return self._family_parents_cache[family_handle]
 
     def _get_parents(self, person_handle, index, gen_limit, person_relationship=None):
         """
@@ -665,15 +702,20 @@ class PedigreeChart(Report):
 
     # helper function from FamilyTree by Reinhard Mueller
     def get_font_height(self, style_name):
-        return pt2cm(self.get_font(style_name).get_size())
+        if style_name not in self._font_height_cache:
+            self._font_height_cache[style_name] = pt2cm(self.get_font(style_name).get_size())
+        return self._font_height_cache[style_name]
 
     # helper function from FamilyTree by Reinhard Mueller
     def get_font(self, style_name):
-        style_sheet = self.doc.get_style_sheet()
-        draw_style = style_sheet.get_draw_style(style_name)
-        paragraph_style_name = draw_style.get_paragraph_style()
-        paragraph_style = style_sheet.get_paragraph_style(paragraph_style_name)
-        return paragraph_style.get_font()
+        """Return cached FontStyle object to avoid repeated stylesheet lookups."""
+        if style_name not in self._font_cache:
+            style_sheet = self.doc.get_style_sheet()
+            draw_style = style_sheet.get_draw_style(style_name)
+            paragraph_style_name = draw_style.get_paragraph_style()
+            paragraph_style = style_sheet.get_paragraph_style(paragraph_style_name)
+            self._font_cache[style_name] = paragraph_style.get_font()
+        return self._font_cache[style_name]
 
     def _draw_page_arrow(self, page_num_text, anchor_x, top_y, direction=1):
         """Draw the unstretched original _ARROW with a single page number inside.
@@ -684,8 +726,7 @@ class PedigreeChart(Report):
             path = _ARROW + np.matrix([anchor_x, top_y])
             text_x = anchor_x - 0.45
         else:
-            flip = np.matrix([[-1, 0], [0, 1]])
-            path = (_ARROW * flip) + np.matrix([anchor_x, top_y])
+            path = _FLIPPED_ARROW + np.matrix([anchor_x, top_y])
             w = round(pt2cm(self.doc.string_width(self.get_font('PC-box'), page_num_text)), 1)
             text_x = anchor_x + 0.75 - w - 0.01
 
