@@ -41,9 +41,13 @@ from collections import deque
 from gramps.gen.display.name import displayer as name_displayer
 from gramps.gen.display.place import displayer as place_displayer
 from gramps.gen.utils.symbols import Symbols
-from gramps.gen.utils.db import get_marriage_or_fallback
+from gramps.gen.utils.db import (
+    get_birth_or_fallback,
+    get_death_or_fallback,
+    get_marriage_or_fallback,
+)
 import gramps.gen.datehandler
-from gramps.gen.lib import ChildRefType
+from gramps.gen.lib import ChildRefType, EventType
 from gramps.gen.plug import docgen
 from gramps.gen.plug.report import Report, MenuReportOptions
 from gramps.gen.plug.docgen import fontscale, IndexMark, INDEX_TYPE_TOC
@@ -187,7 +191,6 @@ class PersonBox:
         self.index = index
         self.person_handle = person_handle
         self.report = report
-        self.birth_symbol, self.marriage_symbol, self.death_symbol = report.bmd_symbols
         self.page_link = page_link
         self.family_handle = family_handle
 
@@ -204,7 +207,7 @@ class PersonBox:
     def getPersonRecord(self):
         """Return the person record using report-level cache."""
         if self.person is None:
-            cache = self.report._person_cache
+            cache = self.report.person_cache
             if self.person_handle not in cache:
                 cache[self.person_handle] = self.report.database.get_person_from_handle(
                     self.person_handle
@@ -232,10 +235,8 @@ class PersonBox:
         width = cm2pt(self.report.max_box_size)
         return fontscale.string_trim(self.report.get_font(self.title_style), name, width)
 
-    def _getDateAndPlace(self, handle, event = None):
+    def _getDateAndPlace(self, event):
         date = place = None
-        if handle is not None:
-            event = self.report.database.get_event_from_handle(handle)
         if event is not None:
             date = gramps.gen.datehandler.get_date(event)
             place_handle = event.get_place_handle()
@@ -264,8 +265,8 @@ class PersonBox:
         """
         if self.name is None or self.content is None or refresh:
             cache_key = (self.person_handle, self.family_handle, self.isMother())
-            if not refresh and cache_key in self.report._info_cache:
-                self.name, self.content = self.report._info_cache[cache_key]
+            if not refresh and cache_key in self.report.info_cache:
+                self.name, self.content = self.report.info_cache[cache_key]
                 return self.name, self.content
 
             person = self.getPersonRecord()
@@ -273,35 +274,41 @@ class PersonBox:
                 return "ERROR", ""
 
             self.name = self._getName()
+            db = self.report.database
+            syms = self.report.event_symbols
 
-            date = place = None
-            birth_ref = person.get_birth_ref()
-            if birth_ref is not None:
-                for e_type, handle in birth_ref.get_referenced_handles():
-                    if e_type == 'Event':
-                        date, place = self._getDateAndPlace(handle)
-            self.content = self._makeContent(self.birth_symbol, date, place)
+            b_evt = get_birth_or_fallback(db, person)
+            date, place = self._getDateAndPlace(b_evt)
+            birth_sym = (
+                syms.get(int(b_evt.get_type()), syms[EventType.BIRTH])
+                if b_evt is not None
+                else syms[EventType.BIRTH]
+            )
+            self.content = self._makeContent(birth_sym, date, place)
 
-            date = place = None
             if not self.isMother():
                 # Note: we don't repeat this information for the mother
                 # Check for a marriage event
+                m_evt = None
                 if self.family_handle is not None:
-                    family = self.report.database.get_family_from_handle(self.family_handle)
+                    family = db.get_family_from_handle(self.family_handle)
                     if family:
-                        m_evt = get_marriage_or_fallback(self.report.database, family)
-                        date, place = self._getDateAndPlace(None, m_evt)
-                        self.content += "\n" + self._makeContent(self.marriage_symbol, date, place)
+                        m_evt = get_marriage_or_fallback(db, family)
+                date, place = self._getDateAndPlace(m_evt)
+                self.content += "\n" + self._makeContent(
+                    syms[EventType.MARRIAGE], date, place
+                )
 
-            date = place = None
-            death_ref = person.get_death_ref()
-            if death_ref is not None:
-                for e_type, handle in death_ref.get_referenced_handles():
-                    if e_type == 'Event':
-                        date, place = self._getDateAndPlace(handle)
-            self.content += "\n" + self._makeContent(self.death_symbol, date, place)
+            d_evt = get_death_or_fallback(db, person)
+            date, place = self._getDateAndPlace(d_evt)
+            death_sym = (
+                syms.get(int(d_evt.get_type()), syms[EventType.DEATH])
+                if d_evt is not None
+                else syms[EventType.DEATH]
+            )
+            self.content += "\n" + self._makeContent(death_sym, date, place)
 
-            self.report._info_cache[cache_key] = (self.name, self.content)
+            self.report.info_cache[cache_key] = (self.name, self.content)
 
         return self.name, self.content
 
@@ -395,9 +402,9 @@ class PedigreeChart(Report):
         # compensate until I find where the calculation is wrong.
         self.max_generations = menu.get_option_by_name('maxgen').get_value() + 1
 
-        self._person_cache = {}
+        self.person_cache = {}
         self._family_parents_cache = {}
-        self._info_cache = {}
+        self.info_cache = {}
         self._font_cache = {}
         self._font_height_cache = {}
 
@@ -469,10 +476,18 @@ class PedigreeChart(Report):
     def _prepare_symbols(self):
         symbols = Symbols()
         get_symbol_fallback = symbols.get_symbol_fallback
-        birth = get_symbol_fallback(symbols.SYMBOL_BIRTH)
-        marriage = get_symbol_fallback(symbols.SYMBOL_MARRIAGE)
-        death = symbols.get_death_symbol_fallback(symbols.DEATH_SYMBOL_LATIN_CROSS)
-        self.bmd_symbols = birth, marriage, death
+        baptism_sym = get_symbol_fallback(symbols.SYMBOL_BAPTISM)
+        self.event_symbols = {
+            EventType.BIRTH: get_symbol_fallback(symbols.SYMBOL_BIRTH),
+            EventType.BAPTISM: baptism_sym,
+            EventType.CHRISTEN: baptism_sym,
+            EventType.MARRIAGE: get_symbol_fallback(symbols.SYMBOL_MARRIAGE),
+            EventType.DEATH: symbols.get_death_symbol_fallback(
+                symbols.DEATH_SYMBOL_LATIN_CROSS
+            ),
+            EventType.BURIAL: get_symbol_fallback(symbols.SYMBOL_BURIED),
+            EventType.CREMATION: get_symbol_fallback(symbols.SYMBOL_CREMATED),
+        }
 
     def _record_source_page(self, target_page, source_page):
         """Record that source_page has an outgoing link to target_page."""
@@ -524,9 +539,9 @@ class PedigreeChart(Report):
             finally:
                 self._user.end_progress()
         finally:
-            self._person_cache.clear()
+            self.person_cache.clear()
             self._family_parents_cache.clear()
-            self._info_cache.clear()
+            self.info_cache.clear()
             self._font_cache.clear()
             self._font_height_cache.clear()
 
